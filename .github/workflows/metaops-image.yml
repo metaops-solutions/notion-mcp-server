@@ -1,0 +1,129 @@
+# MetaOps fork: build the image we deploy to the hetzner-k3s cluster and push it
+# to ghcr.io/metaops-solutions/notion-mcp-server.
+#
+# Kept in its own file (instead of editing publish-docker.yml) so syncing the
+# fork from upstream (awkoy/notion-mcp-server) never conflicts with it.
+#
+# Tags pushed:
+#   push to main  -> sha-<7 char sha>, main
+# (v* tags are left to upstream publish-docker.yml.)
+# Pull requests build the image (amd64) and run a smoke test, but push nothing.
+#
+# The Flux deployment pins an immutable sha-<...> tag; bump it in
+# hetzner-k3s-flux-config/apps/base/notion-mcp/deployment.yaml to roll out.
+name: MetaOps image
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: metaops-image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Build
+        run: npm run build
+
+      - name: Run tests
+        run: npm test
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=false
+          tags: |
+            type=sha,format=short,prefix=sha-,enable=${{ github.event_name != 'pull_request' }}
+            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
+
+      # Build once for amd64 (the cluster nodes are amd64), load it locally and
+      # smoke-test the HTTP transport before anything is pushed.
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: notion-mcp-server:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test (HTTP transport + bearer auth)
+        run: |
+          docker run -d --name smoke --read-only -p 3000:3000 \
+            -e MCP_TRANSPORT=http -e HOST=0.0.0.0 -e PORT=3000 \
+            -e MCP_AUTH_TOKEN=ci-smoke-token -e MCP_ALLOWED_HOSTS=localhost:3000 \
+            -e NOTION_TOKEN=dummy notion-mcp-server:smoke
+          for i in $(seq 1 20); do curl -fsS localhost:3000/health && break; sleep 1; done
+          init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}'
+          hdrs=(-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream')
+          code=$(curl -s -o /dev/null -w '%{http_code}' "${hdrs[@]}" -d "$init" localhost:3000/mcp)
+          test "$code" = 401 || { echo "expected 401 without token, got $code"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' "${hdrs[@]}" -H 'Authorization: Bearer ci-smoke-token' -d "$init" localhost:3000/mcp)
+          test "$code" = 200 || { echo "expected 200 with token, got $code"; docker logs smoke; exit 1; }
+          docker rm -f smoke
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          provenance: mode=max
+          sbom: true
